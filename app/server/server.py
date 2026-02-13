@@ -1,10 +1,22 @@
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from datetime import datetime
+import logging
 import os
 import sqlite3
+import time
+import traceback
 from typing import Optional
 from dotenv import load_dotenv
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("nlq")
 
 # Load .env file from server directory
 load_dotenv()
@@ -42,6 +54,44 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    start = time.perf_counter()
+    body = await request.body()
+    logger.info(
+        "REQ %s %s body=%s",
+        request.method,
+        request.url.path,
+        body.decode(errors="replace")[:500] if body else "",
+    )
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("Unhandled exception during %s %s", request.method, request.url.path)
+        raise
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    logger.info(
+        "RES %s %s status=%d elapsed=%.1fms",
+        request.method,
+        request.url.path,
+        response.status_code,
+        elapsed_ms,
+    )
+    return response
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error(
+        "Exception on %s %s: %s\n%s",
+        request.method,
+        request.url.path,
+        exc,
+        traceback.format_exc(),
+    )
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
 # Global app state
 app_start_time = datetime.now()
 
@@ -57,7 +107,10 @@ async def upload_file(file: UploadFile = File(...)) -> FileUploadResponse:
             raise HTTPException(400, "Only .csv and .json files are supported")
         
         # Generate table name from filename
-        table_name = file.filename.rsplit('.', 1)[0].lower().replace(' ', '_')
+        import re
+        raw_name = file.filename.rsplit('.', 1)[0].lower()
+        table_name = re.sub(r'[^a-z0-9_]', '_', raw_name).strip('_')
+        table_name = re.sub(r'_+', '_', table_name)
         
         # Read file content
         content = await file.read()
@@ -75,6 +128,7 @@ async def upload_file(file: UploadFile = File(...)) -> FileUploadResponse:
             sample_data=result['sample_data']
         )
     except Exception as e:
+        logger.exception("Upload failed for file=%s", file.filename)
         return FileUploadResponse(
             table_name="",
             table_schema={},
@@ -109,6 +163,7 @@ async def process_natural_language_query(request: QueryRequest) -> QueryResponse
             execution_time_ms=execution_time
         )
     except Exception as e:
+        logger.exception("Query failed for query=%s", request.query)
         return QueryResponse(
             sql="",
             results=[],
@@ -147,6 +202,7 @@ async def get_database_schema_endpoint() -> DatabaseSchemaResponse:
             total_tables=len(tables)
         )
     except Exception as e:
+        logger.exception("Schema retrieval failed")
         return DatabaseSchemaResponse(
             tables=[],
             total_tables=0,
@@ -164,6 +220,7 @@ async def generate_insights_endpoint(request: InsightsRequest) -> InsightsRespon
             generated_at=datetime.now()
         )
     except Exception as e:
+        logger.exception("Insights failed for table=%s", request.table_name)
         return InsightsResponse(
             table_name=request.table_name,
             insights=[],
@@ -191,6 +248,7 @@ async def health_check() -> HealthCheckResponse:
             uptime_seconds=uptime
         )
     except Exception as e:
+        logger.exception("Health check failed")
         return HealthCheckResponse(
             status="error",
             database_connected=False,
@@ -227,6 +285,7 @@ async def delete_table(table_name: str):
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception("Delete table failed for table=%s", table_name)
         raise HTTPException(500, f"Error deleting table: {str(e)}")
 
 if __name__ == "__main__":
